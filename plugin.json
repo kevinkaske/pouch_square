@@ -1,0 +1,8 @@
+{
+	"name": "Square",
+	"description": "Customers pay on Square's secure checkout page. Orders are marked paid automatically, and you can refund them from the order page.",
+	"version": "1.0.0",
+	"author": "Pouch",
+	"url": "https://github.com/kevinkaske/pouch_square",
+	"class": "SquarePlugin"
+}
