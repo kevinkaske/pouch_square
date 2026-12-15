@@ -8,8 +8,8 @@ A [Pouch](https://github.com/kevinkaske/pouch) plugin that lets customers pay wi
   whichever is first. The usual confirmation emails go out.
 - Refund from the order page in Pouch, in full or in part: the money goes back through Square. Refunds you make in
   Square's own dashboard are recorded on the order too.
-- If a customer doesn't pay within a day, the payment link is deleted (so it can't be paid later), and the order is
-  cancelled, which puts its stock back.
+- If a customer doesn't pay within a day, the payment link is deleted (so it can't be paid later), and once Square
+  confirms that, the order is cancelled, which puts its stock back.
 
 Needs a version of Pouch whose plugins can add payment providers. See Pouch's
 [docs/PLUGINS.md](https://github.com/kevinkaske/pouch/blob/main/docs/PLUGINS.md).
@@ -49,8 +49,14 @@ tries to pay.
   links nobody paid after a day, and resends refunds that got no answer.
 - Square charges the amount Pouch works out (after discounts, gift cards, shipping and tax) as one line, named after
   the order, with the items listed in its note.
-- Payments taken at your counter or by other apps on the same Square account are left alone: the plugin only acts on
-  Square orders it made for the store.
+- Payments taken at your counter, by other apps, or by another store on the same Square account are left alone: the
+  plugin only acts on Square orders it made for this store (tagged with the store's address).
+- A payment Square is still processing (a bank payment, say) keeps the order waiting: it isn't cancelled, and the
+  customer isn't offered another way to pay until Square settles it.
+- If the plugin can't confirm what became of an unpaid link (say the access token was changed to another Square
+  account), the order is left waiting for you to check, rather than cancelled.
+- A refund Square accepts but turns down later stops counting, and the order's timeline says so, so you can refund
+  again another way.
 - Before turning the plugin off, turn Square off under **Settings → Payment** and let unpaid orders finish. While the
   plugin is off, its webhooks and refunds don't work.
 

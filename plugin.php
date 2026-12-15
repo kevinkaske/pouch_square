@@ -65,6 +65,11 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 	const SANDBOX = 'https://connect.squareupsandbox.com';
 	//The Square API version this plugin was written for
 	const VERSION = '2026-11-18';
+	//A payment link is offered again for this long, then replaced, so the daily
+	//check never deletes a link a shopper was just sent back to
+	const REUSE_HOURS = 12;
+	//A Square order made for a payment link, before it's paid
+	const UNPAID_STATES = array('DRAFT', 'OPEN');
 
 	public function __construct(private string $token, private string $location, private string $signature_key, private bool $production){
 	}
@@ -72,6 +77,12 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 	//Square signs each webhook with the address it was sent to
 	public static function webhookUrl(){
 		return appUrl('/payments/webhook/square');
+	}
+
+	//This store, among any others that share the Square account: Square orders
+	//are tagged with it, so one store never acts on another's
+	public static function storeTag(){
+		return substr(hash('sha256', appUrl('/')), 0, 16);
 	}
 
 	public function id(): string{
@@ -96,19 +107,26 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 
 	//A payment link for what's due, as one line: Square then charges exactly the
 	//amount Pouch worked out, whatever the discounts, gift cards, shipping and tax.
-	//The reference is the link's id. A link from an earlier attempt is reused while
-	//it's still open for the same amount, and otherwise deleted, so it can't be
-	//paid as well.
+	//The reference is the link's id. The last attempt's link is offered again while
+	//it's unpaid, recent and for the same amount; otherwise it's deleted first, so
+	//it can't be paid as well. Two starts at once for the same attempt send the
+	//same idempotency key, so Square makes one link for both.
 	public function start(array $order, array $items, array $settings, string $return_url, string $cancel_url, ?string $previous): array{
 		$due = PouchOrders::due($order);
 		if($previous !== null && self::isId($previous)){
 			$old = $this->link($previous);
-			$old_order = $old === null ? null : $this->squareOrder((string)($old['order_id'] ?? ''));
+			$old_order = $old === null ? null : $this->squareOrder($old['order_id'] ?? null);
 			if($old_order !== null){
-				if($this->paidOn($old_order) !== null){
+				$payment = $this->paymentOn($old_order);
+				if($payment === 'processing'){
+					throw new PouchPaymentException('Square is still processing a payment for this order. It shows here once Square confirms it.');
+				}
+				if($payment !== null){
 					throw new PouchPaymentException('Square has a payment for this order already. It shows here once Square confirms it.');
 				}
-				if(($old_order['state'] ?? '') === 'OPEN' && (int)($old_order['total_money']['amount'] ?? -1) === $due && is_string($old['url'] ?? null)){
+				$created = strtotime((string)($old['created_at'] ?? ''));
+				if(in_array($old_order['state'] ?? '', self::UNPAID_STATES, true) && (int)($old_order['total_money']['amount'] ?? -1) === $due
+					&& is_string($old['url'] ?? null) && $created !== false && $created > time() - self::REUSE_HOURS * 3600){
 					return array('url' => $old['url'], 'reference' => $previous);
 				}
 			}
@@ -120,11 +138,11 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 			return $item['quantity'].' × '.$item['name'].($item['variant_name'] ? ' ('.$item['variant_name'].')' : '');
 		}, $items));
 		list($status, $answer) = $this->request('POST', '/v2/online-checkout/payment-links', array(
-			'idempotency_key' => 'pouch-order-'.$order['id'].'-'.bin2hex(random_bytes(8)),
+			'idempotency_key' => 'pouch-'.self::storeTag().'-'.$order['id'].'-'.substr(hash('sha256', ($previous ?? '').'|'.$due.'|'.$order['currency'].'|'.intdiv(time(), 600)), 0, 16),
 			'order' => array(
 				'location_id' => $this->location,
 				'reference_id' => (string)$order['id'],
-				'metadata' => array('pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']),
+				'metadata' => array('pouch_store' => self::storeTag(), 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']),
 				'line_items' => array(array(
 					'name' => mb_substr($settings['store_name'].' order '.$order['number'], 0, 500),
 					'quantity' => '1',
@@ -152,28 +170,33 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 	//reports it, or null while Square is still processing it
 	public function capture(string $reference): ?array{
 		$link = $this->link($reference);
-		$order = $link === null ? null : $this->squareOrder((string)($link['order_id'] ?? ''));
-		return $order === null ? null : $this->paidOn($order);
+		$order = $link === null ? null : $this->squareOrder($link['order_id'] ?? null);
+		$payment = $order === null ? null : $this->paymentOn($order);
+		return is_array($payment) ? $payment : null;
 	}
 
-	//A link nobody paid in a day is deleted, which cancels its Square order, so it
-	//can't be paid later, and the store's order is cancelled
+	//For attempts unpaid after a day: a payment Square has, or else the link is
+	//deleted, which cancels its Square order so it can't be paid later, and the
+	//store's order is cancelled. Anything less certain (a payment still
+	//processing, a link this account can't find, a deletion Square didn't
+	//confirm) is left for later, or for the merchant.
 	public function check(string $reference): ?array{
 		$link = $this->link($reference);
-		if($link === null){
-			//Deleted in Square's dashboard: its order was cancelled with it
+		$order = $link === null ? null : $this->squareOrder($link['order_id'] ?? null);
+		if($order === null){
+			return null;
+		}
+		$payment = $this->paymentOn($order);
+		if($payment !== null){
+			return is_array($payment) ? $payment : null;
+		}
+		if(($order['state'] ?? '') === 'CANCELED'){
 			return array('type' => 'expired');
 		}
-		$order = $this->squareOrder((string)($link['order_id'] ?? ''));
-		if($order !== null && ($paid = $this->paidOn($order)) !== null){
-			return $paid;
+		if(!in_array($order['state'] ?? '', self::UNPAID_STATES, true)){
+			return null;
 		}
-		if($order !== null && ($order['state'] ?? '') !== 'OPEN'){
-			//Completed with no payment we can see, or cancelled: ask again later
-			return ($order['state'] ?? '') === 'CANCELED' ? array('type' => 'expired') : null;
-		}
-		$this->deleteLink($reference);
-		return array('type' => 'expired');
+		return $this->deleteLink($reference) === ($order['id'] ?? null) ? array('type' => 'expired') : null;
 	}
 
 	public function readWebhook(string $payload, array $server): ?array{
@@ -188,11 +211,11 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		if($type === 'payment.created' || $type === 'payment.updated'){
 			$payment = $event['data']['object']['payment'] ?? null;
 			//A declined card is shown to the shopper on Square's page, where they can try again
-			if(($payment['status'] ?? '') !== 'COMPLETED' || !is_string($payment['order_id'] ?? null) || !is_string($payment['id'] ?? null)){
+			if(($payment['status'] ?? '') !== 'COMPLETED' || !self::isId($payment['order_id'] ?? null) || !self::isId($payment['id'] ?? null)){
 				return null;
 			}
 			//Which store order it's for: Square keeps that on its order, not the payment.
-			//Payments at the counter and from other apps aren't the store's, and are left alone.
+			//Payments at the counter, from other apps or for other stores are left alone.
 			$order_id = $this->storeOrderOf($payment['order_id']);
 			if($order_id === null){
 				return null;
@@ -201,17 +224,22 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		}
 
 		if($type === 'refund.created' || $type === 'refund.updated'){
-			//Refunds made in Square's dashboard. Pouch already counts its own.
 			$refund = $event['data']['object']['refund'] ?? null;
-			if(($refund['status'] ?? '') !== 'COMPLETED' || !is_string($refund['payment_id'] ?? null)){
+			$status = (string)($refund['status'] ?? '');
+			if(!in_array($status, array('COMPLETED', 'REJECTED', 'FAILED'), true) || !self::isId($refund['payment_id'] ?? null) || !self::isId($refund['id'] ?? null)){
 				return null;
 			}
 			$payment = $this->payment($refund['payment_id']);
-			if($payment === null){
+			if($payment === null || $this->storeOrderOf($payment['order_id'] ?? null) === null){
 				return null;
 			}
-			return array('type' => 'refunded', 'payment_reference' => $refund['payment_id'],
-				'refunded_cents' => (int)($payment['refunded_money']['amount'] ?? 0), 'reference' => is_string($refund['id'] ?? null) ? $refund['id'] : null);
+			if($status !== 'COMPLETED'){
+				return array('type' => 'refund_failed', 'payment_reference' => $refund['payment_id'], 'reference' => $refund['id']);
+			}
+			//Matched by its id: refunds Pouch sent are marked done, others are added
+			return array('type' => 'refunded', 'payment_reference' => $refund['payment_id'], 'reference' => $refund['id'],
+				'refund_cents' => (int)($refund['amount_money']['amount'] ?? 0),
+				'refunded_cents' => (int)($payment['refunded_money']['amount'] ?? 0), 'for_store' => true);
 		}
 		return null;
 	}
@@ -220,8 +248,13 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		if(!self::isId($payment_reference)){
 			throw new PouchPaymentException('This order has no Square payment to refund.');
 		}
-		//The refund must be in the payment's own currency
-		$payment = $this->payment($payment_reference);
+		//The refund must be in the payment's own currency. Nothing is sent yet, so
+		//any failure here means the refund wasn't made.
+		try{
+			$payment = $this->payment($payment_reference);
+		}catch(PouchPaymentUnknownException $e){
+			throw new PouchPaymentException('Couldn\'t look up the payment in Square, so the refund wasn\'t sent ('.$e->getMessage().').');
+		}
 		if($payment === null){
 			throw new PouchPaymentException('Square doesn\'t know this payment.');
 		}
@@ -234,14 +267,15 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 			throw new PouchPaymentUnknownException('Square: '.$this->problem($answer));
 		}
 		$refund = $answer['refund'] ?? null;
-		if($status !== 200 || !is_array($refund)){
+		if($status === 200 && (!is_array($refund) || !self::isId($refund['id'] ?? null))){
+			//It may have been made: sent again later with the same key
+			throw new PouchPaymentUnknownException('Square\'s answer didn\'t include the refund.');
+		}
+		if($status !== 200){
 			throw new PouchPaymentException($this->problem($answer));
 		}
 		if(in_array($refund['status'] ?? '', array('REJECTED', 'FAILED'), true)){
 			throw new PouchPaymentException('Square says the refund was '.strtolower($refund['status']).'.');
-		}
-		if(!is_string($refund['id'] ?? null) || $refund['id'] === ''){
-			throw new PouchPaymentUnknownException('Square\'s answer didn\'t include the refund.');
 		}
 		return array('reference' => $refund['id'], 'status' => ($refund['status'] ?? '') === 'COMPLETED' ? 'succeeded' : 'pending');
 	}
@@ -251,25 +285,32 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		return null;
 	}
 
-	//The store order a Square order was made for, or null when it isn't one of the store's
+	//The store order a Square order was made for, or null when it isn't this store's
 	private function storeOrderOf($square_order_id){
 		$order = $this->squareOrder($square_order_id) ?? array();
 		$id = (string)($order['metadata']['pouch_order_id'] ?? '');
-		if(preg_match('/^\d+$/', $id) !== 1 || (string)($order['reference_id'] ?? '') !== $id || ($order['location_id'] ?? null) !== $this->location){
+		if(preg_match('/^\d+$/', $id) !== 1 || (string)($order['reference_id'] ?? '') !== $id
+			|| ($order['metadata']['pouch_store'] ?? null) !== self::storeTag() || ($order['location_id'] ?? null) !== $this->location){
 			return null;
 		}
 		return (int)$id;
 	}
 
-	//A completed payment on a Square order, as a paid event, or null
-	private function paidOn(array $order){
+	//What's been paid on a Square order: a paid event for a completed payment,
+	//'processing' while one is underway (or can't be seen), or null for none
+	private function paymentOn(array $order){
+		$processing = false;
 		foreach(is_array($order['tenders'] ?? null) ? $order['tenders'] : array() as $tender){
-			$payment = $this->payment($tender['payment_id'] ?? null);
-			if($payment !== null && ($payment['status'] ?? '') === 'COMPLETED' && self::isId($payment['id'] ?? null)){
+			$payment = self::isId($tender['payment_id'] ?? null) ? $this->payment($tender['payment_id']) : null;
+			$status = $payment['status'] ?? '';
+			if($status === 'COMPLETED' && self::isId($payment['id'] ?? null)){
 				return array('type' => 'paid') + self::paidEvent($payment);
 			}
+			if(!in_array($status, array('FAILED', 'CANCELED'), true)){
+				$processing = true;
+			}
 		}
-		return null;
+		return $processing ? 'processing' : null;
 	}
 
 	private static function paidEvent(array $payment){
@@ -300,16 +341,22 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		return self::isId($order_id) ? $this->get('/v2/orders/'.$order_id, 'order') : null;
 	}
 
-	//Deleting a link cancels its Square order: https://developer.squareup.com/docs/checkout-api/manage-checkout
-	private function deleteLink($link_id){
-		list($status, $answer) = $this->request('DELETE', '/v2/online-checkout/payment-links/'.$link_id);
-		if($status !== 200 && $status !== 404){
-			throw new PouchPaymentException('Square couldn\'t delete the old payment link: '.$this->problem($answer));
-		}
-	}
-
 	private function payment($payment_id){
 		return self::isId($payment_id) ? $this->get('/v2/payments/'.$payment_id, 'payment') : null;
+	}
+
+	//Deleting a link cancels its Square order
+	//(https://developer.squareup.com/docs/checkout-api/manage-checkout). Returns
+	//the cancelled order's id, or null when the link was already gone.
+	private function deleteLink($link_id){
+		list($status, $answer) = $this->request('DELETE', '/v2/online-checkout/payment-links/'.$link_id);
+		if($status === 404){
+			return null;
+		}
+		if($status !== 200){
+			throw new PouchPaymentException('Square couldn\'t delete the old payment link: '.$this->problem($answer));
+		}
+		return is_string($answer['cancelled_order_id'] ?? null) ? $answer['cancelled_order_id'] : null;
 	}
 
 	private static function isId($id){

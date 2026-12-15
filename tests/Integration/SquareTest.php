@@ -72,19 +72,25 @@ final class SquareTest extends DatabaseTestCase{
 		));
 	}
 
+	//Square makes a payment link's order as a draft
 	private function squareOrder(array $order, string $id = 'SQORDER1', string $location = self::LOCATION, array $extra = array()): void{
 		$this->routes['GET /v2/orders/'.$id] = array(200, array('order' => $extra + array('id' => $id, 'location_id' => $location, 'reference_id' => (string)$order['id'],
-			'metadata' => array('pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']), 'state' => 'OPEN',
+			'metadata' => array('pouch_store' => SquarePayments::storeTag(), 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']), 'state' => 'DRAFT',
 			'total_money' => array('amount' => 5500, 'currency' => 'USD'))));
 	}
 
 	private function link(string $id = 'LINK1', string $order_id = 'SQORDER1'): void{
-		$this->routes['GET /v2/online-checkout/payment-links/'.$id] = array(200, array('payment_link' => array('id' => $id, 'version' => 1, 'order_id' => $order_id, 'url' => 'https://sandbox.square.link/u/'.$id)));
+		$this->routes['GET /v2/online-checkout/payment-links/'.$id] = array(200, array('payment_link' => array('id' => $id, 'version' => 1, 'order_id' => $order_id, 'url' => 'https://sandbox.square.link/u/'.$id, 'created_at' => gmdate('Y-m-d\TH:i:s\Z', time() - 600))));
 	}
 
 	private function payment(string $status = 'COMPLETED', int $amount = 5500): void{
 		$this->routes['GET /v2/payments/PAY1'] = array(200, array('payment' => array('id' => 'PAY1', 'status' => $status, 'order_id' => 'SQORDER1',
 			'amount_money' => array('amount' => $amount, 'currency' => 'USD'), 'refunded_money' => array('amount' => 0, 'currency' => 'USD'))));
+	}
+
+	private function refundEvent(string $id, string $status, int $amount = 1000, string $type = 'refund.updated'): array{
+		return array('type' => $type, 'data' => array('object' => array('refund' => array('id' => $id, 'status' => $status, 'payment_id' => 'PAY1',
+			'amount_money' => array('amount' => $amount, 'currency' => 'USD')))));
 	}
 
 	//An order whose shopper is on Square's page
@@ -148,7 +154,7 @@ final class SquareTest extends DatabaseTestCase{
 
 		//The amount changed: the old link is deleted, so it can't be paid as well
 		$this->routes['GET /v2/orders/SQORDER1'][1]['order']['total_money']['amount'] = 9900;
-		$this->routes['DELETE /v2/online-checkout/payment-links/LINK1'] = array(200, array());
+		$this->routes['DELETE /v2/online-checkout/payment-links/LINK1'] = array(200, array('id' => 'LINK1', 'cancelled_order_id' => 'SQORDER1'));
 		$this->routes['POST /v2/online-checkout/payment-links'] = $this->linked(5500, 'SQORDER2');
 		$this->routes['POST /v2/online-checkout/payment-links'][1]['payment_link']['id'] = 'LINK2';
 		PouchPayments::start($this->db, $this->square, $order, PouchSettings::DEFAULTS);
@@ -209,7 +215,8 @@ final class SquareTest extends DatabaseTestCase{
 		$this->assertSame('Bearer EAAA-token', $sent['headers']['Authorization']);
 		$this->assertSame(SquarePayments::VERSION, $sent['headers']['Square-Version']);
 		$body = $sent['json'];
-		$this->assertStringStartsWith('pouch-order-'.$order['id'].'-', $body['idempotency_key']);
+		$this->assertStringStartsWith('pouch-'.SquarePayments::storeTag().'-'.$order['id'].'-', $body['idempotency_key']);
+		$this->assertSame(SquarePayments::storeTag(), $body['order']['metadata']['pouch_store']);
 		$this->assertSame(self::LOCATION, $body['order']['location_id']);
 		$this->assertSame((string)$order['id'], $body['order']['reference_id']);
 		$this->assertSame((string)$order['id'], $body['order']['metadata']['pouch_order_id']);
@@ -321,19 +328,22 @@ final class SquareTest extends DatabaseTestCase{
 
 		//Square finishes it: Pouch already counts it, so nothing new is added
 		$this->routes['GET /v2/payments/PAY1'][1]['payment']['refunded_money']['amount'] = 1000;
-		$event = $this->webhook(array('type' => 'refund.updated', 'data' => array('object' => array('refund' => array('id' => 'REF1', 'status' => 'COMPLETED', 'payment_id' => 'PAY1')))));
-		PouchPayments::handle($this->db, $this->square, $event);
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF1', 'COMPLETED')));
 		$this->assertCount(1, PouchRefunds::forOrder($this->db, $order['id']));
+		$this->db->where('id', $refund_id);
+		$this->assertSame('succeeded', $this->db->getValue('refunds', 'status'));
+		$this->assertSame(1000, (int)$this->reload($order['id'])['refunded_cents']);
 	}
 
 	public function testARefundMadeInSquaresDashboardIsRecorded(): void{
 		$order = $this->paidOrder();
-		$this->assertNull($this->webhook(array('type' => 'refund.created', 'data' => array('object' => array('refund' => array('id' => 'REF9', 'status' => 'PENDING', 'payment_id' => 'PAY1'))))));
+		$this->assertNull($this->webhook($this->refundEvent('REF9', 'PENDING', 2000, 'refund.created')));
 		$this->routes['GET /v2/payments/PAY1'][1]['payment']['refunded_money']['amount'] = 2000;
-		$event = $this->webhook(array('type' => 'refund.updated', 'data' => array('object' => array('refund' => array('id' => 'REF9', 'status' => 'COMPLETED', 'payment_id' => 'PAY1')))));
-		$this->assertSame(array('type' => 'refunded', 'payment_reference' => 'PAY1', 'refunded_cents' => 2000, 'reference' => 'REF9'), $event);
+		$event = $this->webhook($this->refundEvent('REF9', 'COMPLETED', 2000));
+		$this->assertSame(array('type' => 'refunded', 'payment_reference' => 'PAY1', 'reference' => 'REF9', 'refund_cents' => 2000, 'refunded_cents' => 2000, 'for_store' => true), $event);
 		PouchPayments::handle($this->db, $this->square, $event);
-		$this->assertSame(2000, (int)$this->reload($order['id'])['refunded_cents']);
+		PouchPayments::handle($this->db, $this->square, $event);
+		$this->assertSame(2000, (int)$this->reload($order['id'])['refunded_cents'], 'once');
 	}
 
 	public function testARefusedRefundIsntCounted(): void{
@@ -359,9 +369,133 @@ final class SquareTest extends DatabaseTestCase{
 		$this->assertTrue(PouchRefunds::awaitingProvider($refund), 'sent again later with the same key');
 		$this->assertSame(1000, (int)$this->reload($order['id'])['refunded_cents']);
 
-		$this->routes['POST /v2/refunds'] = array(200, array('refund' => array('status' => 'COMPLETED')));
+		foreach(array(array(), array('refund' => array('status' => 'COMPLETED'))) as $answer){
+			$this->routes['POST /v2/refunds'] = array(200, $answer);
+			try{
+				$this->square->refund('PAY1', 1000, 'pouch-refund-'.$refund_id);
+				$this->fail('an answer without the refund may still have been made');
+			}catch(PouchPaymentUnknownException $e){
+				$this->assertStringContainsString('didn\'t include the refund', $e->getMessage());
+			}
+		}
+	}
+
+	public function testAPaymentStillProcessingIsntCancelledOrPaidAgain(): void{
+		$order = $this->started();
+		$this->tendered($order);
+		$this->payment('PENDING');
+		$this->assertSame(array('pending', null), PouchPayments::complete($this->db, $this->square, $order, ''));
+		PouchPayments::checkStale($this->db, array(), time() + 25 * 3600);
+		$this->assertSame('pending', $this->reload($order['id'])['status']);
+		foreach($this->requests as $request){
+			$this->assertNotSame('DELETE', $request['method']);
+		}
+		$this->expectExceptionMessage('still processing a payment');
+		PouchPayments::start($this->db, $this->square, $this->reload($order['id']), PouchSettings::DEFAULTS);
+	}
+
+	public function testAnAttemptSquareCantConfirmIsLeftAlone(): void{
+		$order = $this->started();
+		//Not found: another Square account, say, after the keys were changed
+		unset($this->routes['GET /v2/online-checkout/payment-links/LINK1']);
+		PouchPayments::checkStale($this->db, array(), time() + 25 * 3600);
+		$this->assertSame('pending', $this->reload($order['id'])['status']);
+
+		//Deleted, but Square didn't say it cancelled this order
+		$this->link();
+		$this->routes['DELETE /v2/online-checkout/payment-links/LINK1'] = array(404, array());
+		PouchPayments::checkStale($this->db, array(), time() + 50 * 3600);
+		$this->assertSame('pending', $this->reload($order['id'])['status']);
+	}
+
+	public function testAnOldLinkIsReplacedNotReused(): void{
+		$order = $this->started();
+		$this->routes['GET /v2/online-checkout/payment-links/LINK1'][1]['payment_link']['created_at'] = gmdate('Y-m-d\TH:i:s\Z', time() - 13 * 3600);
+		$this->routes['DELETE /v2/online-checkout/payment-links/LINK1'] = array(200, array('id' => 'LINK1', 'cancelled_order_id' => 'SQORDER1'));
+		$this->routes['POST /v2/online-checkout/payment-links'] = $this->linked(5500, 'SQORDER2');
+		$this->routes['POST /v2/online-checkout/payment-links'][1]['payment_link']['id'] = 'LINK2';
+		PouchPayments::start($this->db, $this->square, $order, PouchSettings::DEFAULTS);
+		$this->assertSame('LINK2', $this->reload($order['id'])['payment_reference']);
+	}
+
+	public function testTwoStartsAtOnceAskForTheSameLink(): void{
+		$order = $this->order();
+		$this->routes['POST /v2/online-checkout/payment-links'] = $this->linked(5500);
+		$this->square->start($order, array(), PouchSettings::DEFAULTS, 'https://shop.example.com/r', 'https://shop.example.com/c', null);
+		$this->square->start($order, array(), PouchSettings::DEFAULTS, 'https://shop.example.com/r', 'https://shop.example.com/c', null);
+		$keys = array_map(function($r){ return $r['json']['idempotency_key']; }, $this->requests);
+		$this->assertCount(2, $keys);
+		$this->assertSame($keys[0], $keys[1]);
+		$this->assertStringStartsWith('pouch-'.SquarePayments::storeTag().'-'.$order['id'].'-', $keys[0]);
+		$this->assertLessThanOrEqual(192, strlen($keys[0]));
+	}
+
+	public function testAnotherStoresOrderIsLeftAlone(): void{
+		$order = $this->order();
+		$this->squareOrder($order);
+		$this->routes['GET /v2/orders/SQORDER1'][1]['order']['metadata']['pouch_store'] = 'another-store';
+		$this->assertNull($this->webhook($this->paymentEvent('COMPLETED')));
+	}
+
+	public function testARefundSquareTurnsDownLaterStopsCounting(): void{
+		$order = $this->paidOrder();
+		$this->routes['POST /v2/refunds'] = array(200, array('refund' => array('id' => 'REF1', 'status' => 'PENDING')));
+		list($refund_id) = $this->refund($order, 1000);
+		$event = $this->webhook($this->refundEvent('REF1', 'REJECTED'));
+		$this->assertSame(array('type' => 'refund_failed', 'payment_reference' => 'PAY1', 'reference' => 'REF1'), $event);
+		PouchPayments::handle($this->db, $this->square, $event);
+		PouchPayments::handle($this->db, $this->square, $event);
+		$this->db->where('id', $refund_id);
+		$this->assertSame('failed', $this->db->getValue('refunds', 'status'));
+		$this->assertSame(0, (int)$this->reload($order['id'])['refunded_cents']);
+		$this->db->where('order_id', $order['id']);
+		$this->db->where('message', '%didn\'t go through%', 'LIKE');
+		$this->assertSame(1, (int)$this->db->getValue('order_events', 'COUNT(*)'), 'noted once');
+	}
+
+	public function testADashboardRefundIsCountedBesideAPendingOne(): void{
+		$order = $this->paidOrder();
+		$this->routes['POST /v2/refunds'] = array(200, array('refund' => array('id' => 'REF1', 'status' => 'PENDING')));
+		$this->refund($order, 1000);
+		//Square's total only has the completed one
+		$this->routes['GET /v2/payments/PAY1'][1]['payment']['refunded_money']['amount'] = 500;
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF9', 'COMPLETED', 500)));
+		$this->assertSame(1500, (int)$this->reload($order['id'])['refunded_cents']);
+	}
+
+	public function testARefundWebhookBeforeThePaymentsIsSentAgainLater(): void{
+		$order = $this->order();
+		$this->tendered($order);
+		$this->payment();
+		$event = $this->webhook($this->refundEvent('REF9', 'COMPLETED', 2000));
+		try{
+			PouchPayments::handle($this->db, $this->square, $event);
+			$this->fail('asks Square to send it again');
+		}catch(PouchPaymentUnknownException $e){
+		}
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->paymentEvent('COMPLETED')));
+		PouchPayments::handle($this->db, $this->square, $event);
+		$this->assertSame(2000, (int)$this->reload($order['id'])['refunded_cents']);
+	}
+
+	public function testARefundWhileOneIsBeingSentWaits(): void{
+		$order = $this->paidOrder();
+		$this->routes['POST /v2/refunds'] = array(503, array());
+		$this->refund($order, 1000);
 		$this->expectException(PouchPaymentUnknownException::class);
-		$this->square->refund('PAY1', 1000, 'pouch-refund-'.$refund_id);
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF9', 'COMPLETED', 500)));
+	}
+
+	public function testARefundThatCantLookUpThePaymentIsntSent(): void{
+		$order = $this->paidOrder();
+		$this->routes['GET /v2/payments/PAY1'] = array(401, array('errors' => array(array('code' => 'UNAUTHORIZED', 'detail' => 'This request could not be authorized.'))));
+		list($refund_id, $error) = $this->refund($order, 1000);
+		$this->assertNull($refund_id);
+		$this->assertStringContainsString('the refund wasn\'t sent', (string)$error);
+		$this->assertSame(0, (int)$this->reload($order['id'])['refunded_cents']);
+		foreach($this->requests as $request){
+			$this->assertNotSame('/v2/refunds', $request['path']);
+		}
 	}
 
 	public function testTheAdminPageShowsTheWebhookAddress(): void{
