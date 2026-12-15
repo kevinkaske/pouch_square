@@ -444,6 +444,17 @@ final class SquareTest extends DatabaseTestCase{
 		PouchPayments::start($this->db, $this->square, $stale, PouchSettings::DEFAULTS);
 	}
 
+	public function testACheckThatRacesANewAttemptDoesntCancelIt(): void{
+		$order = $this->started();
+		//The check read the order with LINK1; the shopper has since started LINK2
+		$this->db->where('id', $order['id']);
+		$this->db->update('orders', array('payment_reference' => 'LINK2'));
+		$this->assertNull(PouchPayments::handle($this->db, $this->square, array('type' => 'expired', 'order_id' => (int)$order['id'], 'reference' => 'LINK1')));
+		$this->assertSame('pending', $this->reload($order['id'])['status']);
+		$this->assertFalse(PouchOrders::changeStatus($this->db, $order, 'cancelled', null, array(), null, array(), array('payment_reference')));
+		$this->assertSame('pending', $this->reload($order['id'])['status']);
+	}
+
 	public function testAFailedRefundsItemsStayReturned(): void{
 		$order = $this->paidOrder();
 		$this->db->where('order_id', $order['id']);

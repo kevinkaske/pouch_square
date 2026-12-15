@@ -61,14 +61,11 @@ final class SquarePlugin extends PouchPlugin{
 	}
 
 	//This store, among any others that share the Square account: made once and
-	//kept, so it stays the same if the store's address changes
+	//kept (two requests at once agree on it), so it stays the same if the store's
+	//address changes
 	private static function storeTag(PouchPluginContext $context){
 		$tag = $context->state()['store_tag'] ?? null;
-		if(!is_string($tag) || preg_match('/^[a-f0-9]{16}$/', $tag) !== 1){
-			$tag = bin2hex(random_bytes(8));
-			$context->saveState(array('store_tag' => $tag));
-		}
-		return $tag;
+		return is_string($tag) && $tag !== '' ? $tag : (string)$context->stateOnce('store_tag', bin2hex(random_bytes(8)));
 	}
 }
 
