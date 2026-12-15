@@ -8,6 +8,8 @@
   mix them up; refunds are matched by Square's refund id, a refund Square turns down later stops counting, and a
   refund webhook that arrives before the payment's is asked for again; a refund whose payment can't be looked up
   isn't reported as sent; an answer without the refund is treated as unknown and sent again with the same key.
+  The store tag is now an id kept in the plugin's state, so it survives an address change; a link is only replaced
+  once Square confirms the old one was cancelled; a refund Square turns down leaves its returned items returned.
   Needs the Pouch version that adds `refund_cents` and `refund_failed` payment events.
 
 ## 1.0.0

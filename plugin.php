@@ -29,14 +29,14 @@ final class SquarePlugin extends PouchPlugin{
 	}
 
 	public function paymentProviders(PouchPluginContext $context){
-		return array($this->square());
+		return array($this->square($context));
 	}
 
 	public function adminDetails(PouchPluginContext $context){
 		return array(
 			array('label' => 'Webhook URL', 'value' => SquarePayments::webhookUrl(), 'copy' => true,
 				'hint' => 'Add a webhook subscription with this URL for the payment.created, payment.updated, refund.created and refund.updated events.'),
-			array('label' => 'Mode', 'value' => $this->square()->testMode() ? 'Sandbox: no real money moves' : 'Production'),
+			array('label' => 'Mode', 'value' => $this->setting('environment') === 'production' ? 'Production' : 'Sandbox: no real money moves'),
 		);
 	}
 
@@ -50,13 +50,25 @@ final class SquarePlugin extends PouchPlugin{
 		);
 	}
 
-	private function square(){
+	private function square(PouchPluginContext $context){
 		return new SquarePayments(
 			(string)$this->setting('access_token'),
 			(string)$this->setting('location_id'),
 			(string)$this->setting('signature_key'),
-			$this->setting('environment') === 'production'
+			$this->setting('environment') === 'production',
+			self::storeTag($context)
 		);
+	}
+
+	//This store, among any others that share the Square account: made once and
+	//kept, so it stays the same if the store's address changes
+	private static function storeTag(PouchPluginContext $context){
+		$tag = $context->state()['store_tag'] ?? null;
+		if(!is_string($tag) || preg_match('/^[a-f0-9]{16}$/', $tag) !== 1){
+			$tag = bin2hex(random_bytes(8));
+			$context->saveState(array('store_tag' => $tag));
+		}
+		return $tag;
 	}
 }
 
@@ -71,7 +83,9 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 	//A Square order made for a payment link, before it's paid
 	const UNPAID_STATES = array('DRAFT', 'OPEN');
 
-	public function __construct(private string $token, private string $location, private string $signature_key, private bool $production){
+	//$store_tag: this store, among any others that share the Square account. Square
+	//orders are tagged with it, so one store never acts on another's.
+	public function __construct(private string $token, private string $location, private string $signature_key, private bool $production, private string $store_tag){
 	}
 
 	//Square signs each webhook with the address it was sent to
@@ -79,10 +93,8 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		return appUrl('/payments/webhook/square');
 	}
 
-	//This store, among any others that share the Square account: Square orders
-	//are tagged with it, so one store never acts on another's
-	public static function storeTag(){
-		return substr(hash('sha256', appUrl('/')), 0, 16);
+	public function storeTag(){
+		return $this->store_tag;
 	}
 
 	public function id(): string{
@@ -108,14 +120,19 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 	//A payment link for what's due, as one line: Square then charges exactly the
 	//amount Pouch worked out, whatever the discounts, gift cards, shipping and tax.
 	//The reference is the link's id. The last attempt's link is offered again while
-	//it's unpaid, recent and for the same amount; otherwise it's deleted first, so
-	//it can't be paid as well. Two starts at once for the same attempt send the
+	//it's unpaid, recent and for the same amount; otherwise it's deleted first, and
+	//a new one is only made once Square confirms the old one can't be paid. (A link
+	//Square can't find is taken as deleted: keep the same Square account while
+	//orders are waiting for payment.) Two starts at once for the same attempt send the
 	//same idempotency key, so Square makes one link for both.
 	public function start(array $order, array $items, array $settings, string $return_url, string $cancel_url, ?string $previous): array{
 		$due = PouchOrders::due($order);
 		if($previous !== null && self::isId($previous)){
 			$old = $this->link($previous);
 			$old_order = $old === null ? null : $this->squareOrder($old['order_id'] ?? null);
+			if($old !== null && $old_order === null){
+				throw new PouchPaymentException('Square couldn\'t find the order for this order\'s last payment link.');
+			}
 			if($old_order !== null){
 				$payment = $this->paymentOn($old_order);
 				if($payment === 'processing'){
@@ -130,19 +147,19 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 					return array('url' => $old['url'], 'reference' => $previous);
 				}
 			}
-			if($old !== null){
-				$this->deleteLink($previous);
+			if($old !== null && $this->deleteLink($previous) !== ($old_order['id'] ?? null)){
+				throw new PouchPaymentException('Square didn\'t confirm that this order\'s last payment link was cancelled.');
 			}
 		}
 		$list = implode(', ', array_map(function($item){
 			return $item['quantity'].' × '.$item['name'].($item['variant_name'] ? ' ('.$item['variant_name'].')' : '');
 		}, $items));
 		list($status, $answer) = $this->request('POST', '/v2/online-checkout/payment-links', array(
-			'idempotency_key' => 'pouch-'.self::storeTag().'-'.$order['id'].'-'.substr(hash('sha256', ($previous ?? '').'|'.$due.'|'.$order['currency'].'|'.intdiv(time(), 600)), 0, 16),
+			'idempotency_key' => 'pouch-'.$this->store_tag.'-'.$order['id'].'-'.substr(hash('sha256', ($previous ?? '').'|'.$due.'|'.$order['currency'].'|'.intdiv(time(), 600)), 0, 16),
 			'order' => array(
 				'location_id' => $this->location,
 				'reference_id' => (string)$order['id'],
-				'metadata' => array('pouch_store' => self::storeTag(), 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']),
+				'metadata' => array('pouch_store' => $this->store_tag, 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']),
 				'line_items' => array(array(
 					'name' => mb_substr($settings['store_name'].' order '.$order['number'], 0, 500),
 					'quantity' => '1',
@@ -290,7 +307,7 @@ final class SquarePayments implements PouchPaymentProvider, PouchRefundingProvid
 		$order = $this->squareOrder($square_order_id) ?? array();
 		$id = (string)($order['metadata']['pouch_order_id'] ?? '');
 		if(preg_match('/^\d+$/', $id) !== 1 || (string)($order['reference_id'] ?? '') !== $id
-			|| ($order['metadata']['pouch_store'] ?? null) !== self::storeTag() || ($order['location_id'] ?? null) !== $this->location){
+			|| ($order['metadata']['pouch_store'] ?? null) !== $this->store_tag || ($order['location_id'] ?? null) !== $this->location){
 			return null;
 		}
 		return (int)$id;

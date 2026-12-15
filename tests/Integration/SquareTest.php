@@ -75,7 +75,7 @@ final class SquareTest extends DatabaseTestCase{
 	//Square makes a payment link's order as a draft
 	private function squareOrder(array $order, string $id = 'SQORDER1', string $location = self::LOCATION, array $extra = array()): void{
 		$this->routes['GET /v2/orders/'.$id] = array(200, array('order' => $extra + array('id' => $id, 'location_id' => $location, 'reference_id' => (string)$order['id'],
-			'metadata' => array('pouch_store' => SquarePayments::storeTag(), 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']), 'state' => 'DRAFT',
+			'metadata' => array('pouch_store' => $this->square->storeTag(), 'pouch_order_id' => (string)$order['id'], 'pouch_order_number' => (string)$order['number']), 'state' => 'DRAFT',
 			'total_money' => array('amount' => 5500, 'currency' => 'USD'))));
 	}
 
@@ -215,8 +215,8 @@ final class SquareTest extends DatabaseTestCase{
 		$this->assertSame('Bearer EAAA-token', $sent['headers']['Authorization']);
 		$this->assertSame(SquarePayments::VERSION, $sent['headers']['Square-Version']);
 		$body = $sent['json'];
-		$this->assertStringStartsWith('pouch-'.SquarePayments::storeTag().'-'.$order['id'].'-', $body['idempotency_key']);
-		$this->assertSame(SquarePayments::storeTag(), $body['order']['metadata']['pouch_store']);
+		$this->assertStringStartsWith('pouch-'.$this->square->storeTag().'-'.$order['id'].'-', $body['idempotency_key']);
+		$this->assertSame($this->square->storeTag(), $body['order']['metadata']['pouch_store']);
 		$this->assertSame(self::LOCATION, $body['order']['location_id']);
 		$this->assertSame((string)$order['id'], $body['order']['reference_id']);
 		$this->assertSame((string)$order['id'], $body['order']['metadata']['pouch_order_id']);
@@ -408,6 +408,82 @@ final class SquareTest extends DatabaseTestCase{
 		$this->assertSame('pending', $this->reload($order['id'])['status']);
 	}
 
+	public function testTheStoreTagIsKeptWhenTheAddressChanges(): void{
+		global $config;
+		$tag = $this->square->storeTag();
+		$this->assertMatchesRegularExpression('/^[a-f0-9]{16}$/', $tag);
+		$config['address'] = 'https://new-domain.example.com';
+		PouchPlugins::forget();
+		$this->assertSame($tag, PouchPayments::provider('square', array())->storeTag());
+	}
+
+	public function testAnOldLinkSquareDoesntConfirmCancellingIsntReplaced(): void{
+		$order = $this->started();
+		$this->routes['GET /v2/orders/SQORDER1'][1]['order']['total_money']['amount'] = 9900;
+		$this->routes['POST /v2/online-checkout/payment-links'] = $this->linked(5500, 'SQORDER2');
+		foreach(array(array(404, array()), array(200, array('id' => 'LINK1', 'cancelled_order_id' => 'SOMETHING_ELSE'))) as $answer){
+			$this->routes['DELETE /v2/online-checkout/payment-links/LINK1'] = $answer;
+			try{
+				PouchPayments::start($this->db, $this->square, $order, PouchSettings::DEFAULTS);
+				$this->fail('not replaced');
+			}catch(PouchPaymentException $e){
+				$this->assertStringContainsString('didn\'t confirm', $e->getMessage());
+			}
+		}
+		unset($this->routes['GET /v2/orders/SQORDER1']);
+		$this->expectExceptionMessage('couldn\'t find the order');
+		PouchPayments::start($this->db, $this->square, $order, PouchSettings::DEFAULTS);
+	}
+
+	public function testAnOrderCancelledWhileStartingIsntPaid(): void{
+		$order = $this->order();
+		$this->routes['POST /v2/online-checkout/payment-links'] = $this->linked(5500);
+		$stale = $order;
+		PouchOrders::changeStatus($this->db, $order, 'cancelled', null, array(), 'Cancelled.');
+		$this->expectExceptionMessage('can no longer be paid');
+		PouchPayments::start($this->db, $this->square, $stale, PouchSettings::DEFAULTS);
+	}
+
+	public function testAFailedRefundsItemsStayReturned(): void{
+		$order = $this->paidOrder();
+		$this->db->where('order_id', $order['id']);
+		$item = $this->db->getOne('order_items');
+		$this->db->where('id', $item['product_id']);
+		$stock = (int)$this->db->getValue('products', 'inventory');
+		$this->routes['POST /v2/refunds'] = array(200, array('refund' => array('id' => 'REF1', 'status' => 'PENDING')));
+		list($clean) = PouchRefunds::validate($this->db, $order, array('amount' => '25.00', 'quantity' => array($item['id'] => '1'), 'restock' => '1'));
+		list($refund_id) = PouchRefunds::create($this->db, $order, $clean, null, $this->square);
+		$this->assertNotNull($refund_id);
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF1', 'FAILED', 2500)));
+		$this->db->where('id', $item['product_id']);
+		$this->assertSame($stock + 1, (int)$this->db->getValue('products', 'inventory'), 'back in stock once');
+		$this->assertSame(1, PouchRefunds::returnable($this->db, $order['id'])[$item['id']], 'still returned');
+		$this->assertSame(0, (int)$this->reload($order['id'])['refunded_cents']);
+	}
+
+	public function testARefundFailingBeforeItsAnswerIsSavedIsHeardAgain(): void{
+		$order = $this->paidOrder();
+		$this->routes['POST /v2/refunds'] = array(503, array());
+		$this->refund($order, 1000);
+		$this->expectException(PouchPaymentUnknownException::class);
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF1', 'FAILED')));
+	}
+
+	public function testADashboardRefundThatDoesntFitBesideAPendingOneWaits(): void{
+		$order = $this->paidOrder();
+		$this->routes['POST /v2/refunds'] = array(200, array('refund' => array('id' => 'REF1', 'status' => 'PENDING')));
+		$this->refund($order, 2500);
+		$event = $this->webhook($this->refundEvent('REF9', 'COMPLETED', 4000));
+		try{
+			PouchPayments::handle($this->db, $this->square, $event);
+			$this->fail('waits for the pending one');
+		}catch(PouchPaymentUnknownException $e){
+		}
+		PouchPayments::handle($this->db, $this->square, $this->webhook($this->refundEvent('REF1', 'REJECTED', 2500)));
+		PouchPayments::handle($this->db, $this->square, $event);
+		$this->assertSame(4000, (int)$this->reload($order['id'])['refunded_cents']);
+	}
+
 	public function testAnOldLinkIsReplacedNotReused(): void{
 		$order = $this->started();
 		$this->routes['GET /v2/online-checkout/payment-links/LINK1'][1]['payment_link']['created_at'] = gmdate('Y-m-d\TH:i:s\Z', time() - 13 * 3600);
@@ -426,7 +502,7 @@ final class SquareTest extends DatabaseTestCase{
 		$keys = array_map(function($r){ return $r['json']['idempotency_key']; }, $this->requests);
 		$this->assertCount(2, $keys);
 		$this->assertSame($keys[0], $keys[1]);
-		$this->assertStringStartsWith('pouch-'.SquarePayments::storeTag().'-'.$order['id'].'-', $keys[0]);
+		$this->assertStringStartsWith('pouch-'.$this->square->storeTag().'-'.$order['id'].'-', $keys[0]);
 		$this->assertLessThanOrEqual(192, strlen($keys[0]));
 	}
 

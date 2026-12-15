@@ -50,11 +50,13 @@ tries to pay.
 - Square charges the amount Pouch works out (after discounts, gift cards, shipping and tax) as one line, named after
   the order, with the items listed in its note.
 - Payments taken at your counter, by other apps, or by another store on the same Square account are left alone: the
-  plugin only acts on Square orders it made for this store (tagged with the store's address).
+  plugin only acts on Square orders it made for this store (tagged with an id the plugin keeps, so it survives a
+  change of the store's address).
 - A payment Square is still processing (a bank payment, say) keeps the order waiting: it isn't cancelled, and the
   customer isn't offered another way to pay until Square settles it.
 - If the plugin can't confirm what became of an unpaid link (say the access token was changed to another Square
-  account), the order is left waiting for you to check, rather than cancelled.
+  account), the order is left waiting for you to check, rather than cancelled. Keep the same Square account while
+  orders are waiting for payment.
 - A refund Square accepts but turns down later stops counting, and the order's timeline says so, so you can refund
   again another way.
 - Before turning the plugin off, turn Square off under **Settings → Payment** and let unpaid orders finish. While the
